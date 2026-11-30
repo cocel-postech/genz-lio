@@ -1267,11 +1267,16 @@ ROS 1-to-ROS 2 bag conversion, troubleshooting, and DDS settings.
 If you use GenZ-LIO, please cite our [paper](https://arxiv.org/abs/2603.16273).
 
 ```bibtex
-@article{lee2026genzlio,
-  title={{GenZ-LIO: Generalizable LiDAR-Inertial Odometry Beyond Confined--Open Boundaries}},
+@ARTICLE{lee2026genzlio,
   author={Lee, Daehan and Lim, Hyungtae and Kim, Seongjun and Rho, Soonbin and Lee, Changhyeon and Park, Sanghyun and Hong, Junwoo and Choi, Eunseon and Jo, Hyunyoung and Han, Soohee},
-  journal={arXiv preprint arXiv:2603.16273},
-  year={2026}
+  journal={IEEE Transactions on Field Robotics}, 
+  title={{GenZ-LIO: Generalizable LiDAR-Inertial Odometry Beyond Confined–Open Boundaries}}, 
+  year={2026},
+  volume={3},
+  number={},
+  pages={1110-1139},
+  keywords={Laser radar;Sequences;Sequential analysis;Measurement;Odometry;Tracking;Planing;Gain;Distance measurement;Robots;Light detection and ranging (LiDAR)-inertial odometry (LIO);localization;mapping},
+  doi={10.1109/TFR.2026.3742678}
 }
 ```
 
@@ -1282,7 +1287,7 @@ For LiDAR-only odometry, see [GenZ-ICP](https://github.com/cocel-postech/genz-ic
 @article{lee2024genzicp,
   author={Lee, Daehan and Lim, Hyungtae and Han, Soohee},
   title={{GenZ-ICP: Generalizable and Degeneracy-Robust LiDAR Odometry Using an Adaptive Weighting}},
-  journal={IEEE Robotics and Automation Letters (RA-L)},
+  journal={IEEE Robotics and Automation Letters},
   year={2025},
   volume={10},
   number={1},
