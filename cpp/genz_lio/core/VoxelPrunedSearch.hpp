@@ -14,12 +14,6 @@
 
 namespace genz_lio {
 
-/// Nearest map point to the query, among those within the residual gate.
-void associateEuclidean(const PointWithCov &query, const std::vector<MapPoint> &neighbors,
-                        MapPoint &closest_neighbor, double &squared_closest_distance,
-                        bool &updated, const double squared_point_sigma_threshold);
-
-
 void buildHybridResidual(const PointWithCov &pv, const OctoTree *current_octo,
                            const double sigma_num, bool &plane_match_found,
                            double &prob, PointToPlaneMatch &plane_match,
@@ -41,7 +35,6 @@ void buildPointResidual(const PointWithCov &pv, const OctoTree *current_octo,
                                 int &point_search_count);
 
 
-std::vector<Vec3i> getCandidateVoxels(const int mag_shift, const Vec3i max_voxel_shift);
 
 double getDistanceToNeighborVoxel(const Vec3i voxel_shift, const VoxelKey  near_position, const Vec3 loc_xyz, const double voxel_size);
 

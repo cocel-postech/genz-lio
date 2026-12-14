@@ -86,13 +86,13 @@ class VisualizationMap {
 
     static void collect(const OctoTree *cell, std::vector<Vec3> &points) {
         bool children = false;
-        for (const auto *child : cell->leaves_) {
+        for (const auto *child : cell->children()) {
             if (child) { children = true; collect(child, points); }
         }
         if (children) return;
-        const auto &samples = cell->grid_points_.empty() ? cell->temp_points_ : cell->grid_points_;
-        for (const auto &sample : samples) points.push_back(sample.point);
-        if (samples.empty() && cell->plane().is_plane) points.push_back(cell->plane().center);
+        const auto n = cell->displayCount();
+        for (std::size_t i = 0; i < n; ++i) points.push_back(cell->displayPoint(i).point);
+        if (!n && cell->isPlanar()) points.push_back(cell->fit().center);
     }
 
     template <typename Matches> static py::array_t<double> matchArray(const Matches &matches) {
@@ -557,42 +557,32 @@ PYBIND11_MODULE(genz_lio_pybind, m) {
             // Collect small leaf descriptors, then write directly into the final
             // owned NumPy buffer. A growing vector of every XYZ used to allocate
             // and copy the full map several times on each displayed frame.
-            struct Samples {
-                const std::vector<MapPoint> *points;
-                const Vec3 *center;
-            };
-            std::vector<Samples> leaves;
+            std::vector<const OctoTree *> leaves;
             leaves.reserve(s.map().size());
             std::size_t count = 0;
             // Render retained leaf candidates, or a fitted plane centre when
             // mature planar cells have released their raw samples. No writes.
             auto collect = [&](auto &&self, const OctoTree *cell) -> void {
                 bool children = false;
-                for (const auto *child : cell->leaves_) {
+                for (const auto *child : cell->children()) {
                     if (child) { children = true; self(self, child); }
                 }
                 if (children) return;
-                const auto &points = cell->grid_points_.empty() ? cell->temp_points_ : cell->grid_points_;
-                if (!points.empty()) {
-                    leaves.push_back({&points, nullptr});
-                    count += points.size();
-                } else if (cell->plane().is_plane) {
-                    leaves.push_back({nullptr, &cell->plane().center});
-                    ++count;
+                const auto n = cell->displayCount();
+                if (n || cell->isPlanar()) {
+                    leaves.push_back(cell);
+                    count += n ? n : 1;
                 }
             };
             for (const auto &entry : s.map()) collect(collect, entry.second);
             py::array_t<double> map({static_cast<py::ssize_t>(count), py::ssize_t(3)});
             auto values = map.mutable_unchecked<2>();
             std::size_t index = 0;
-            for (const auto &leaf : leaves) {
-                if (leaf.points) {
-                    for (const auto &point : *leaf.points) {
-                        for (int j = 0; j < 3; ++j) values(index, j) = point.point[j];
-                        ++index;
-                    }
-                } else {
-                    for (int j = 0; j < 3; ++j) values(index, j) = (*leaf.center)[j];
+            for (const auto *leaf : leaves) {
+                const auto n = leaf->displayCount();
+                for (std::size_t i = 0; i < (n ? n : 1); ++i) {
+                    const auto &p = n ? leaf->displayPoint(i).point : leaf->fit().center;
+                    for (int j = 0; j < 3; ++j) values(index, j) = p[j];
                     ++index;
                 }
             }

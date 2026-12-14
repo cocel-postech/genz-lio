@@ -152,18 +152,18 @@ void fractionalVoxelsKeepDistinctCandidates() {
 
             cell.temp_points_ = {first, first, near, far};
             cell.initCandidatePoints();
-            GENZ_CHECK(cell.grid_points_.size() == 2);
-            GENZ_CHECK((cell.grid_points_[1].point - far.point).norm() < 1e-12);
+            GENZ_CHECK(cell.candidateCount() == 2);
+            GENZ_CHECK((cell.candidate(1).point - far.point).norm() < 1e-12);
 
             for (int repeat = 0; repeat < 80; ++repeat) {
                 cell.updateCandidatePoint(first);
                 cell.updateCandidatePoint(near);
             }
-            GENZ_CHECK(cell.grid_points_.size() == 2);
+            GENZ_CHECK(cell.candidateCount() == 2);
             PointWithCov another = first;
             another.point.y() = 1.5 * spacing;
             cell.updateCandidatePoint(another);
-            GENZ_CHECK(cell.grid_points_.size() == 3);
+            GENZ_CHECK(cell.candidateCount() == 3);
         }
     }
 }

@@ -1,6 +1,8 @@
 // This file is part of GenZ-LIO, released under the GNU GPL v2.
 #pragma once
 
+#include "StoredCovariance.hpp"
+
 #include <Eigen/Core>
 #include <Eigen/Dense>
 
@@ -63,20 +65,19 @@ struct PointWithCov {
 /// Retained world-frame coordinates and covariance; scan-only fields stay in PointWithCov.
 struct MapPoint {
     Vec3 point = Vec3::Zero();
-    Mat3 cov = Mat3::Zero();
+    StoredCovariance cov{Mat3::Zero()};
     MapPoint() = default;
     MapPoint(const PointWithCov &p) : point(p.point), cov(p.cov) {}
 };
-static_assert(sizeof(MapPoint) == 96, "Preserve double map coordinates/covariance");
+static_assert(sizeof(MapPoint) == 80, "Preserve double map coordinates/covariance");
 
-/// A locally fitted plane and the uncertainty of its parameters.
-struct Plane {
+/// Fit statistics and visualization state, including rejected plane fits.
+struct PlaneFit {
     Vec3 center = Vec3::Zero();
     Vec3 normal = Vec3::Zero();
     Vec3 x_normal = Vec3::Zero();
     Vec3 y_normal = Vec3::Zero();
     Mat3 covariance = Mat3::Zero();
-    Mat6 plane_cov = Mat6::Zero();
 
     float radius = 0.0f;
     float min_eigen_value = 1.0f;
@@ -95,6 +96,11 @@ struct Plane {
     // Only used when publishing the map for visualization.
     bool is_update = false;
     int last_update_points_size = 0;
+};
+
+/// A locally fitted plane and the uncertainty of its parameters.
+struct Plane : PlaneFit {
+    Mat6 plane_cov = Mat6::Zero();
 };
 
 /// A point-to-plane correspondence.
