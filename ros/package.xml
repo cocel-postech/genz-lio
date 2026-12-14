@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>genz_lio</name>
-  <version>0.1.1</version>
+  <version>0.1.2</version>
   <description>
     GenZ-LIO: generalizable LiDAR-inertial odometry that adapts to changes in
     spatial scale across confined and open environments.
