@@ -24,8 +24,8 @@
 <span>&nbsp;&nbsp;•&nbsp;&nbsp;</span>
 [ROS](ros/README.md)
 
-<a href="pictures/GenZ-LIO.gif" title="Open the 30-second GIF">
-  <img src="pictures/GenZ-LIO_20s.webp" width="1000" alt="GenZ-LIO on NarrowWide Handheld-A-01" />
+<a href="pictures/GenZ-LIO_60s.gif" title="Open the 60-second GIF">
+  <img src="pictures/GenZ-LIO_60s.webp" width="1000" alt="GenZ-LIO on NarrowWide Handheld-A-01" />
 </a>
 <br /><br />
 
