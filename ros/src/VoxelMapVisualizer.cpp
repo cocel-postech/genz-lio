@@ -37,13 +37,13 @@ void jetColor(double v, const double vmin, const double vmax, std::uint8_t &r, s
 }
 
 /// Walks an octree, collecting the planes that have changed since the last publish.
-void collectPlanes(const OctoTree *cell, const int max_layer, std::vector<Plane> &planes) {
+void collectPlanes(const OctoTree *cell, const int max_layer, std::vector<const OctoTree *> &planes) {
     if (cell == nullptr || cell->layer_ > max_layer) return;
-    if (cell->plane().is_update) planes.push_back(cell->plane());
+    if (cell->fit().is_update) planes.push_back(cell);
 
     // A cell that fits a plane has no children worth descending into.
-    if (cell->layer_ < cell->max_layer_ && !cell->plane().is_plane) {
-        for (int i = 0; i < 8; ++i) collectPlanes(cell->leaves_[i], max_layer, planes);
+    if (cell->layer_ < cell->max_layer_ && !cell->isPlanar()) {
+        for (const auto *child : cell->children()) collectPlanes(child, max_layer, planes);
     }
 }
 
@@ -70,13 +70,16 @@ Quaternion planeOrientation(const Plane &plane) {
 
 MarkerArray buildVoxelMapMarkers(const VoxelMapType &voxel_map, const int max_layer,
                                  const std::string &frame, const Time &stamp) {
-    std::vector<Plane> planes;
+    // The map is read-only during publication. Collect pointers instead
+    // of duplicating every fitted plane and its 6x6 covariance.
+    std::vector<const OctoTree *> planes;
     for (const auto &entry : voxel_map) collectPlanes(entry.second, max_layer, planes);
 
     MarkerArray markers;
     markers.markers.reserve(planes.size());
 
-    for (const auto &plane : planes) {
+    for (const auto *cell : planes) {
+        const auto plane = cell->plane();
         const double trace =
             std::min(plane.plane_cov.block<3, 3>(0, 0).diagonal().sum(), kMaxTrace) / kMaxTrace;
         std::uint8_t r, g, b;

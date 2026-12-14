@@ -39,7 +39,7 @@ int main() {
     buildVoxelMap(line,4,1,{5},100,100,0.01f,64,4,true,map);
     auto* cell=map.begin()->second;
     GENZ_CHECK(!cell->plane_ptr_->is_plane && cell->init_grids_);
-    GENZ_CHECK(!cell->grid_points_.empty());
+    GENZ_CHECK(cell->candidateCount() > 0);
     auto query=point(Vec3(1.01,0.5,0.5));
     bool found=false;double nearest=0.1;int count=0;PointToPointMatch match;
     buildPointResidual(query,cell,0.1,found,nearest,match,count);

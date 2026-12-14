@@ -3,22 +3,46 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
+#include <variant>
 
 namespace genz_lio {
 
-void associateEuclidean(const PointWithCov &query, const std::vector<MapPoint> &neighbors,
-                        MapPoint &closest_neighbor, double &squared_closest_distance,
-                        bool &updated, const double squared_point_sigma_threshold) {
-  for (const auto &neighbor : neighbors) {
-    const double squared_distance = (neighbor.point - query.point_world).squaredNorm();
-    if (squared_distance >= squared_point_sigma_threshold) continue;
-    if (squared_closest_distance <= squared_distance) continue;
+namespace {
 
-    closest_neighbor = neighbor;
-    squared_closest_distance = squared_distance;
-    updated = true;
+// Keep the centre first and traverse the candidates in insertion order.
+// Equal distances retain the first match, and the variance uses the full
+// number of tested points, including the centre when it participates.
+void searchCell(const PointWithCov &query, const OctoTree &cell, double threshold,
+                bool &found, double &nearest, PointToPointMatch &match, int &count) {
+  const MapPoint *closest = nullptr;
+  auto consider = [&](const MapPoint &p) {
+    const double d = (p.point - query.point_world).squaredNorm();
+    if (d >= threshold || nearest <= d) return;
+    nearest = d;
+    closest = &p;
+  };
+  if (cell.init_octo_) {
+    consider(cell.centerPoint());
+    ++count;
+    const auto n = cell.candidateCount();
+    count += n;
+    for (std::size_t i = 0; i < n; ++i) consider(cell.candidate(i));
+  } else {
+    count += cell.temp_points_.size();
+    for (const auto &p : cell.temp_points_) consider(p);
+  }
+  if (closest) {
+    found = true;
+    match.point = query.point;
+    match.point_world = query.point_world;
+    match.cov_lidar = query.cov_lidar;
+    match.point_center = closest->point;
+    match.point_cov = closest->cov.matrix();
   }
 }
+
+}  // namespace
 
 void buildHybridResidual(const PointWithCov &pv, const OctoTree *current_octo,
                            const double sigma_num, bool &plane_match_found,
@@ -32,8 +56,8 @@ void buildHybridResidual(const PointWithCov &pv, const OctoTree *current_octo,
 
   double radius_k = 3;
   Eigen::Vector3d p_w = pv.point_world;
-  if (current_octo->plane().is_plane) {
-    const Plane &plane = current_octo->plane();
+  if (current_octo->isPlanar()) {
+    const Plane &plane = *current_octo->plane_ptr_;
     float dis_to_plane =
         fabs(plane.normal(0) * p_w(0) + plane.normal(1) * p_w(1) +
              plane.normal(2) * p_w(2) + plane.d);
@@ -65,124 +89,26 @@ void buildHybridResidual(const PointWithCov &pv, const OctoTree *current_octo,
           plane_match.cov_lidar = pv.cov_lidar;
         }
         return;
-      } else {
-        if (plane_match_found)  return; // A point already matched to a plane needs no point-to-point search.
-
-        bool updated = false;
-
-        // The cell is planar but the residual was rejected: fall back to its candidates.
-        MapPoint closest_neighbor = current_octo->pv_center;
-        std::vector<MapPoint> octo_center;
-        octo_center.push_back(std::move(closest_neighbor));
-
-        associateEuclidean(pv, octo_center, closest_neighbor,
-                                            squared_closest_distance, updated,
-                                            squared_point_sigma_threshold);
-        point_search_count += octo_center.size();
-        const auto &neighbors = current_octo->grid_points_;
-        associateEuclidean(pv, neighbors, closest_neighbor,
-                                            squared_closest_distance, updated,
-                                            squared_point_sigma_threshold);
-        point_search_count += neighbors.size();
-
-        if (updated) {
-          point_match_found = true;
-          point_match.point = pv.point;
-          point_match.point_world = pv.point_world;
-          point_match.cov_lidar = pv.cov_lidar;
-          point_match.point_center = closest_neighbor.point;
-          point_match.point_cov = closest_neighbor.cov;
-        }
-        return;
-      }
-    } else {
-      if (plane_match_found)  return;
-
-      // Planar cell whose residual was rejected.
-      bool updated = false;
-      MapPoint closest_neighbor = current_octo->pv_center;
-      std::vector<MapPoint> octo_center;
-      octo_center.push_back(std::move(closest_neighbor));
-
-      associateEuclidean(pv, octo_center, closest_neighbor,
-                                          squared_closest_distance, updated,
-                                          squared_point_sigma_threshold);
-      point_search_count += octo_center.size();
-      const auto &neighbors = current_octo->grid_points_;
-      associateEuclidean(pv, neighbors, closest_neighbor,
-                                          squared_closest_distance, updated,
-                                          squared_point_sigma_threshold);
-      point_search_count += neighbors.size();
-
-      if (updated) {
-        point_match_found = true;
-        point_match.point = pv.point;
-        point_match.point_world = pv.point_world;
-        point_match.cov_lidar = pv.cov_lidar;
-        point_match.point_center = closest_neighbor.point;
-        point_match.point_cov = closest_neighbor.cov;
-      }
-      return;
-    }
-  } else {
-    // Only search for a point-to-point match when no plane was found.
-    if (!plane_match_found) {
-      // Too few points to fit a plane, so search the temporary points instead.
-      // The deepest layer cannot subdivide further, so it searches its candidates.
-      bool updated = false;
-      MapPoint closest_neighbor = current_octo->pv_center;
-      if (!(current_octo->init_octo_)){ 
-        const auto &neighbors = current_octo->temp_points_;
-        associateEuclidean(pv, neighbors, closest_neighbor,
-                                            squared_closest_distance, updated,
-                                            squared_point_sigma_threshold);
-        point_search_count += neighbors.size();
-
-      }
-      else if(current_layer == max_layer - 1){
-        std::vector<MapPoint> octo_center;
-        octo_center.push_back(std::move(closest_neighbor));
-        associateEuclidean(pv, octo_center, closest_neighbor,
-                                            squared_closest_distance, updated,
-                                            squared_point_sigma_threshold);
-        point_search_count += octo_center.size();
-
-        const auto &neighbors = current_octo->grid_points_;
-        associateEuclidean(pv, neighbors, closest_neighbor,
-                                            squared_closest_distance, updated,
-                                            squared_point_sigma_threshold);
-        point_search_count += neighbors.size();
-
-      }
-      if (updated) {  // Either uninitialized or at the deepest layer, so there is nothing below.
-        point_match_found = true;
-        point_match.point = pv.point;
-        point_match.point_world = pv.point_world;
-        point_match.cov_lidar = pv.cov_lidar;
-        point_match.point_center = closest_neighbor.point;
-        point_match.point_cov = closest_neighbor.cov;
-        return;
       }
     }
+    // The planar residual was rejected. Fall back to point candidates.
+    if (!plane_match_found)
+      searchCell(pv, *current_octo, squared_point_sigma_threshold, point_match_found,
+                 squared_closest_distance, point_match, point_search_count);
+    return;
+  }
 
-    // Without enough points there are no children to descend into.
-    if (!(current_octo->init_octo_))  return;
-
-    if (current_layer < max_layer-1) {
-      for (size_t leafnum = 0; leafnum < 8; leafnum++) {
-        if (current_octo->leaves_[leafnum] != nullptr) {
-
-          OctoTree *leaf_octo = current_octo->leaves_[leafnum];
-          buildHybridResidual(pv, leaf_octo,
-                                        sigma_num, plane_match_found, prob, plane_match, 
-                                        squared_point_sigma_threshold, point_match_found,
-                                        squared_closest_distance, point_match, point_search_count);
-        }
-      }
-      return;
-    } else {
-      return;
-    }
+  if (!current_octo->init_octo_ || current_layer == max_layer - 1) {
+    if (!plane_match_found)
+      searchCell(pv, *current_octo, squared_point_sigma_threshold, point_match_found,
+                 squared_closest_distance, point_match, point_search_count);
+    return;
+  }
+  for (const auto *child : current_octo->children()) {
+    if (child)
+      buildHybridResidual(pv, child, sigma_num, plane_match_found, prob, plane_match,
+                          squared_point_sigma_threshold, point_match_found,
+                          squared_closest_distance, point_match, point_search_count);
   }
 }
 
@@ -192,8 +118,8 @@ void buildPlaneResidual(const PointWithCov &pv, const OctoTree *current_octo,
                                 double &prob, PointToPlaneMatch &plane_match) {
   double radius_k = 3;
   Eigen::Vector3d p_w = pv.point_world;
-  if (current_octo->plane().is_plane) {
-    const Plane &plane = current_octo->plane();
+  if (current_octo->isPlanar()) {
+    const Plane &plane = *current_octo->plane_ptr_;
     float dis_to_plane =
         fabs(plane.normal(0) * p_w(0) + plane.normal(1) * p_w(1) +
              plane.normal(2) * p_w(2) + plane.d);
@@ -234,13 +160,10 @@ void buildPlaneResidual(const PointWithCov &pv, const OctoTree *current_octo,
   } else {
     if (!(current_octo->init_octo_))  return;
     if (current_layer < max_layer - 1) {
-      for (size_t leafnum = 0; leafnum < 8; leafnum++) {
-        if (current_octo->leaves_[leafnum] != nullptr) {
-
-          OctoTree *leaf_octo = current_octo->leaves_[leafnum];
-          buildPlaneResidual(pv, leaf_octo, current_layer + 1, max_layer,
-                                    sigma_num, plane_match_found, prob, plane_match);
-        }
+      for (const auto *child : current_octo->children()) {
+        if (child)
+          buildPlaneResidual(pv, child, current_layer + 1, max_layer, sigma_num,
+                             plane_match_found, prob, plane_match);
       }
       return;
     } else {
@@ -254,140 +177,43 @@ void buildPointResidual(const PointWithCov &pv, const OctoTree *current_octo,
                                 bool &point_match_found,
                                 double &squared_closest_distance, PointToPointMatch &point_match,
                                 int &point_search_count) {
-  const int current_layer = current_octo->layer_;
-  const int max_layer = current_octo->max_layer_;
-
-  Eigen::Vector3d p_w = pv.point_world;
-  if (current_octo->plane().is_plane) {
-    bool updated = false;
-
-    MapPoint closest_neighbor = current_octo->pv_center;
-    std::vector<MapPoint> octo_center;
-    octo_center.push_back(std::move(closest_neighbor));
-
-    associateEuclidean(pv, octo_center, closest_neighbor,
-                                        squared_closest_distance, updated,
-                                        squared_point_sigma_threshold);
-    point_search_count += octo_center.size();
-    const auto &neighbors = current_octo->grid_points_;
-    associateEuclidean(pv, neighbors, closest_neighbor,
-                                        squared_closest_distance, updated,
-                                        squared_point_sigma_threshold);
-    point_search_count += neighbors.size();
-
-    if (updated) {
-      point_match_found = true;
-      point_match.point = pv.point;
-      point_match.point_world = pv.point_world;
-      point_match.cov_lidar = pv.cov_lidar;
-      point_match.point_center = closest_neighbor.point;
-      point_match.point_cov = closest_neighbor.cov;
-    }
+  if (current_octo->isPlanar() || !current_octo->init_octo_ ||
+      current_octo->layer_ == current_octo->max_layer_ - 1) {
+    searchCell(pv, *current_octo, squared_point_sigma_threshold, point_match_found,
+               squared_closest_distance, point_match, point_search_count);
     return;
-  } else {
-    bool updated = false;
-    MapPoint closest_neighbor = current_octo->pv_center;
-    if (!(current_octo->init_octo_)){ 
-      const auto &neighbors = current_octo->temp_points_;
-      associateEuclidean(pv, neighbors, closest_neighbor,
-                                          squared_closest_distance, updated,
-                                          squared_point_sigma_threshold);
-      point_search_count += neighbors.size();
-
-    }
-    else if(current_layer == max_layer - 1){
-      std::vector<MapPoint> octo_center;
-      octo_center.push_back(std::move(closest_neighbor));
-      associateEuclidean(pv, octo_center, closest_neighbor,
-                                          squared_closest_distance, updated,
-                                          squared_point_sigma_threshold);
-      point_search_count += octo_center.size();
-
-      const auto &neighbors = current_octo->grid_points_;
-      associateEuclidean(pv, neighbors, closest_neighbor,
-                                          squared_closest_distance, updated,
-                                          squared_point_sigma_threshold);
-      point_search_count += neighbors.size();
-
-    }
-    if (updated) {  // Either uninitialized or at the deepest layer, so there is nothing below.
-      point_match_found = true;
-      point_match.point = pv.point;
-      point_match.point_world = pv.point_world;
-      point_match.cov_lidar = pv.cov_lidar;
-      point_match.point_center = closest_neighbor.point;
-      point_match.point_cov = closest_neighbor.cov;
-      return;
-    }
-
-    if (!(current_octo->init_octo_))  return;
-
-    if (current_layer < max_layer-1) {
-      for (size_t leafnum = 0; leafnum < 8; leafnum++) {
-        if (current_octo->leaves_[leafnum] != nullptr) {
-
-          OctoTree *leaf_octo = current_octo->leaves_[leafnum];
-          buildPointResidual(pv, leaf_octo,
-                                    squared_point_sigma_threshold,point_match_found,
-                                    squared_closest_distance, point_match, point_search_count);
-        }
-      }
-      return;
-    } else {
-      return;
-    }
+  }
+  for (const auto *child : current_octo->children()) {
+    if (child)
+      buildPointResidual(pv, child, squared_point_sigma_threshold, point_match_found,
+                         squared_closest_distance, point_match, point_search_count);
   }
 }
 
-std::vector<Vec3i> getCandidateVoxels(const int mag_shift, const Vec3i max_voxel_shift) {
-  const int num_shift = (1 << mag_shift) - 1;
-  std::vector<Vec3i> voxel_shifts(num_shift);
-  const int dx = max_voxel_shift.x();
-  const int dy = max_voxel_shift.y();
-  const int dz = max_voxel_shift.z();
-  if (mag_shift == 3) {
-    voxel_shifts[0] = Vec3i(dx, 0, 0);
-    voxel_shifts[1] = Vec3i(0, dy, 0);
-    voxel_shifts[2] = Vec3i(0, 0, dz);
-    voxel_shifts[3] = Vec3i(dx, dy, 0);
-    voxel_shifts[4] = Vec3i(dx, 0, dz);
-    voxel_shifts[5] = Vec3i(0, dy, dz);
-    voxel_shifts[6] = Vec3i(dx, dy, dz);
-  }
-  else if (mag_shift == 2) {
-    if (dx == 0) {
-      voxel_shifts[0] = Vec3i(0, dy, 0);
-      voxel_shifts[1] = Vec3i(0, 0, dz);
-      voxel_shifts[2] = Vec3i(0, dy, dz);
+namespace {
 
-    }
-    else if (dy == 0) {
-      voxel_shifts[0] = Vec3i(dx, 0, 0);
-      voxel_shifts[1] = Vec3i(0, 0, dz);
-      voxel_shifts[2] = Vec3i(dx, 0, dz);
+// Enumerate the same face, edge and corner offsets in order, without a
+// heap allocation in the per-point correspondence search.
+struct NeighborOffsets {
+  std::array<Vec3i, 7> offsets;
+  int count = 0;
 
-    }
-    else {
-      voxel_shifts[0] = Vec3i(dx, 0, 0);
-      voxel_shifts[1] = Vec3i(0, dy, 0);
-      voxel_shifts[2] = Vec3i(dx, dy, 0);
-    }
+  explicit NeighborOffsets(const Vec3i &s) {
+    const int x = s.x(), y = s.y(), z = s.z();
+    if (x) offsets[count++] = Vec3i(x, 0, 0);
+    if (y) offsets[count++] = Vec3i(0, y, 0);
+    if (z) offsets[count++] = Vec3i(0, 0, z);
+    if (x && y) offsets[count++] = Vec3i(x, y, 0);
+    if (x && z) offsets[count++] = Vec3i(x, 0, z);
+    if (y && z) offsets[count++] = Vec3i(0, y, z);
+    if (x && y && z) offsets[count++] = s;
   }
-  else {
-    if (dx != 0) voxel_shifts[0] = Vec3i(dx, 0, 0);
-    else if (dy != 0) voxel_shifts[0] = Vec3i(0, dy, 0);
-    else  voxel_shifts[0] = Vec3i(0, 0, dz);
-  }
-  // const std::vector<Vec3i> voxel_shifts{
-  //     {Vec3i{1, 0, 0},   Vec3i{-1, 0, 0},  Vec3i{0, 1, 0},   Vec3i{0, -1, 0},
-  //     Vec3i{0, 0, 1},   Vec3i{0, 0, -1},  Vec3i{1, 1, 0},   Vec3i{1, -1, 0},  Vec3i{-1, 1, 0},
-  //     Vec3i{-1, -1, 0}, Vec3i{1, 0, 1},   Vec3i{1, 0, -1},  Vec3i{-1, 0, 1},  Vec3i{-1, 0, -1},
-  //     Vec3i{0, 1, 1},   Vec3i{0, 1, -1},  Vec3i{0, -1, 1},  Vec3i{0, -1, -1}, Vec3i{1, 1, 1},
-  //     Vec3i{1, 1, -1},  Vec3i{1, -1, 1},  Vec3i{1, -1, -1}, Vec3i{-1, 1, 1},  Vec3i{-1, 1, -1},
-  //     Vec3i{-1, -1, 1}, Vec3i{-1, -1, -1}}};
 
-  return voxel_shifts;
-}
+  const Vec3i *begin() const { return offsets.data(); }
+  const Vec3i *end() const { return begin() + count; }
+};
+
+}  // namespace
 
 double getDistanceToNeighborVoxel(const Vec3i voxel_shift, const VoxelKey  near_position, const Vec3 loc_xyz, const double voxel_size) {
   double squared_dist_to_near;
@@ -435,24 +261,16 @@ void buildHybridResidualListPerPointRange(const tsl::robin_map<VoxelKey, OctoTre
                                           std::vector<PointToPlaneMatch> &plane_matches,
                                           std::vector<PointToPointMatch> &point_matches) {
 
-  std::mutex mylock;
   plane_matches.clear();
   point_matches.clear();
-  std::vector<PointToPlaneMatch> all_plane_matches(pv_list.size());
-  std::vector<PointToPointMatch> all_point_matches(pv_list.size());
-  std::vector<int> correspondence_type(pv_list.size(), 0);
-  std::vector<size_t> index(pv_list.size());
-
-  size_t plane_match_count = 0;
-  size_t point_match_count = 0;
-
-  for (size_t i = 0; i < index.size(); ++i) {
-    index[i] = i;
-  }
-
-#pragma omp parallel for
-  for (int i = 0; i < index.size(); i++) {
-    PointWithCov pv = pv_list[i];
+  // Each query writes one disjoint slot. Gather in input order so parallel
+  // scheduling cannot change the order of rows in the filter.
+  using Match = std::variant<std::monostate, PointToPlaneMatch, PointToPointMatch>;
+  std::vector<Match> matches(pv_list.size());
+  std::size_t plane_count = 0, point_count = 0;
+#pragma omp parallel for reduction(+:plane_count,point_count)
+  for (int i = 0; i < pv_list.size(); ++i) {
+    const auto &pv = pv_list[i];
     const Vec3& loc_xyz = pv.point_world;
     VoxelKey position(loc_xyz / voxel_size);
 
@@ -485,13 +303,11 @@ void buildHybridResidualListPerPointRange(const tsl::robin_map<VoxelKey, OctoTre
 
         VoxelKey nearest_position = position;
         Vec3i max_voxel_shift = Vec3i::Zero();
-        int mag_shift = 3;
 
         const double searching_threshold = current_octo->quater_length_*2.0/3.0;
         for (int j=0; j<3 ; j++) {
           if (loc_xyz(j) > (current_octo->voxel_center_[j] + searching_threshold)) max_voxel_shift(j) = 1;
           else if (loc_xyz(j) < (current_octo->voxel_center_[j] - searching_threshold)) max_voxel_shift(j) = -1;
-          else  mag_shift--;
         }
 
         double closest_distance_to_surf = voxel_size;
@@ -518,22 +334,21 @@ void buildHybridResidualListPerPointRange(const tsl::robin_map<VoxelKey, OctoTre
           if (iter_nearest != voxel_map.end()) {
 
             const double squared_closest_distance_to_surf = closest_distance_to_surf * closest_distance_to_surf;
-            if (squared_closest_distance_to_surf < squared_closest_distance && squared_closest_distance_to_surf < squared_point_sigma_threshold)
-              buildHybridResidual(pv, iter_nearest->second,
-                                            sigma_num, plane_match_found, prob, plane_match,
-                                            squared_point_sigma_threshold, 
-                                            point_match_found, squared_closest_distance, 
-                                            point_match, point_search_count);
-              buildPlaneResidual(pv, iter_nearest->second, 0, max_layer, sigma_num,
-                                        plane_match_found, prob, plane_match);
+            if (squared_closest_distance_to_surf < squared_closest_distance &&
+                squared_closest_distance_to_surf < squared_point_sigma_threshold) {
+              buildHybridResidual(pv, iter_nearest->second, sigma_num, plane_match_found, prob,
+                                  plane_match, squared_point_sigma_threshold, point_match_found,
+                                  squared_closest_distance, point_match, point_search_count);
+            }
+            // Plane search is independent of the point-distance gate.
+            buildPlaneResidual(pv, iter_nearest->second, 0, max_layer, sigma_num,
+                               plane_match_found, prob, plane_match);
 
             point_match.num_candidate_voxels++;
           }
 
           if (!plane_match_found) {
-            const auto &voxel_shifts = getCandidateVoxels(mag_shift, max_voxel_shift);
-
-            for (const Vec3i & voxel_shift:voxel_shifts)  {
+            for (const auto &voxel_shift : NeighborOffsets(max_voxel_shift)) {
               VoxelKey near_position = position;
               near_position.x += voxel_shift.x();
               near_position.y += voxel_shift.y();
@@ -557,33 +372,21 @@ void buildHybridResidualListPerPointRange(const tsl::robin_map<VoxelKey, OctoTre
       point_match.num_neighbors = point_search_count;
 
       if (plane_match_found) {
-        mylock.lock();
-        plane_match_count++;
-        correspondence_type[i] = 1; 
-        all_plane_matches[i] = plane_match;
-        mylock.unlock();
+        ++plane_count;
+        matches[i] = plane_match;
       } else if (point_match_found) {
-        mylock.lock();
-        point_match_count++;
-        correspondence_type[i] = 2;
-        all_point_matches[i] = point_match;
-        mylock.unlock();
-      } else {
-        mylock.lock();
-        correspondence_type[i] = 0;
-        mylock.unlock();
+        ++point_count;
+        matches[i] = point_match;
       }
-
     }
   }
-  plane_matches.reserve(plane_match_count);
-  point_matches.reserve(point_match_count);
-  for (size_t i = 0; i < correspondence_type.size(); i++) {
-    if (correspondence_type[i] == 1) {
-      plane_matches.emplace_back(all_plane_matches[i]);
-    } else if (correspondence_type[i] == 2) {
-      point_matches.emplace_back(all_point_matches[i]);
-    } 
+  plane_matches.reserve(plane_count);
+  point_matches.reserve(point_count);
+  for (const auto &match : matches) {
+    if (const auto *plane = std::get_if<PointToPlaneMatch>(&match))
+      plane_matches.push_back(*plane);
+    else if (const auto *point = std::get_if<PointToPointMatch>(&match))
+      point_matches.push_back(*point);
   }
 }
 
@@ -593,23 +396,13 @@ void buildPlaneResidualList(const tsl::robin_map<VoxelKey, OctoTree *, VoxelHash
                           const std::vector<PointWithCov> &pv_list,
                           std::vector<PointToPlaneMatch> &plane_matches,
                           std::vector<Eigen::Vector3d> &non_match) {
-  std::mutex mylock;
   plane_matches.clear();
   non_match.clear();
-  std::vector<PointToPlaneMatch> all_plane_matches(pv_list.size());
-  std::vector<Vec3> non_match_list(pv_list.size());
-  std::vector<bool> plane_match_flags(pv_list.size());
-  std::vector<size_t> index(pv_list.size());
-
-  size_t plane_match_count = 0;
-  size_t non_match_num = 0;
-  for (size_t i = 0; i < index.size(); ++i) {
-    index[i] = i;
-    plane_match_flags[i] = false;
-  }
-#pragma omp parallel for
-  for (int i = 0; i < index.size(); i++) {
-    PointWithCov pv = pv_list[i];
+  std::vector<std::optional<PointToPlaneMatch>> matches(pv_list.size());
+  std::size_t plane_count = 0;
+#pragma omp parallel for reduction(+:plane_count)
+  for (int i = 0; i < pv_list.size(); ++i) {
+    const auto &pv = pv_list[i];
     const Vec3& loc_xyz = pv.point_world;
     VoxelKey position(loc_xyz / voxel_size);
     // The root voxel the query point falls in.
@@ -663,36 +456,16 @@ void buildPlaneResidualList(const tsl::robin_map<VoxelKey, OctoTree *, VoxelHash
 
       }
       if (plane_match_found) {
-        mylock.lock();
-        plane_match_count++;
-        plane_match_flags[i] = true;
-        all_plane_matches[i] = plane_match;
-        mylock.unlock();
-      } else {
-        mylock.lock();
-        non_match_num++;
-        plane_match_flags[i] = false;
-        non_match_list[i] = pv.point;
-        mylock.unlock();
+        ++plane_count;
+        matches[i] = plane_match;
       }
     }
-    else {
-      mylock.lock();
-      non_match_num++;
-      plane_match_flags[i] = false;
-      non_match_list[i] = pv.point;
-      mylock.unlock();
-    }
   }
-  plane_matches.reserve(plane_match_count);
-  non_match.reserve(non_match_num);
-  for (size_t i = 0; i < plane_match_flags.size(); i++) {
-    if (plane_match_flags[i]) {
-      plane_matches.emplace_back(all_plane_matches[i]);
-    }
-    else{
-      non_match.emplace_back(non_match_list[i]);
-    }
+  plane_matches.reserve(plane_count);
+  non_match.reserve(matches.size() - plane_count);
+  for (std::size_t i = 0; i < matches.size(); ++i) {
+    if (matches[i]) plane_matches.push_back(*matches[i]);
+    else non_match.push_back(pv_list[i].point);
   }
 }
 

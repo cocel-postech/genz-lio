@@ -3,10 +3,49 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace genz_lio {
 
 std::atomic<int> g_plane_id{0};
+
+VoxelSettings::VoxelSettings(int depth, const std::vector<int> &thresholds, int max_points,
+                             int max_mature_points, float planar_threshold, double voxel_size,
+                             int max_candidates, int reduction_ratio, bool hybrid)
+    : depth(depth), max_points(max_points), max_mature_points(max_mature_points),
+      planar_threshold(planar_threshold), hybrid(hybrid) {
+  // Depth zero still has a root and uses the first threshold. Keep the
+  // configured depth for the original root-only search and display rules.
+  const int count = std::max(1, depth);
+  if (static_cast<std::size_t>(count) > thresholds.size())
+    throw std::invalid_argument("mapping.layer_point_size needs one threshold per octree layer");
+  layers.reserve(count);
+  for (int i = 0; i < count; ++i) {
+    const int budget = std::max(static_cast<int>(max_candidates / std::pow(reduction_ratio, i)), 1);
+    const double edge = voxel_size / std::pow(2.0, i);
+    layers.push_back({thresholds[i], budget, edge * edge / budget});
+  }
+}
+
+namespace {
+
+Vec3 rootCenter(const VoxelKey &key, float edge) {
+  return Vec3((0.5 + key.x) * edge, (0.5 + key.y) * edge, (0.5 + key.z) * edge);
+}
+
+OctoTree &rootFor(VoxelMapType &map, const Vec3 &point, float edge,
+                  const std::shared_ptr<const VoxelSettings> &settings) {
+  const VoxelKey key(point / edge);
+  auto &root = map[key];
+  if (!root) {
+    root = new OctoTree(0, settings);
+    root->quater_length_ = edge / 4;
+    Eigen::Map<Vec3>(root->voxel_center_) = rootCenter(key, edge);
+  }
+  return *root;
+}
+
+}  // namespace
 
 double computeMotionThreshold(const Eigen::Quaterniond &rot, const Vec3 &pos, const double max_range_motion, const Vec3 query)
 {
@@ -34,43 +73,11 @@ void buildVoxelMap(const std::vector<PointWithCov> &input_points, // pv_list
                    const bool hybrid_metric_enabled,
                    tsl::robin_map<VoxelKey, OctoTree *, VoxelHash> &feat_map) {
 
-  uint plsize = input_points.size();
-  for (uint i = 0; i < plsize; i++) {
-        const PointWithCov p_v = input_points[i];
-    // Allign a float array
-    const Vec3& loc_xyz = p_v.point;
-
-    // Align voxel loc id
-    VoxelKey position(loc_xyz / voxel_size);
-
-
-    // Find the pointer of query voxel
-    auto iter = feat_map.find(position);
-    if (iter != feat_map.end()) {
-      feat_map[position]->temp_points_.push_back(p_v);
-      feat_map[position]->new_points_num_++;
-    } else {
-      OctoTree *octo_tree =
-          new OctoTree(max_layer, 0, layer_point_size, max_points_size,
-                       max_mature_points_size,
-                       planer_threshold,
-                       voxel_size, max_points_per_voxel, reduction_ratio, hybrid_metric_enabled);
-      feat_map[position] = octo_tree;
-      feat_map[position]->quater_length_ = voxel_size / 4;
-      feat_map[position]->voxel_center_[0] = (0.5 + position.x) * voxel_size;
-      feat_map[position]->voxel_center_[1] = (0.5 + position.y) * voxel_size;
-      feat_map[position]->voxel_center_[2] = (0.5 + position.z) * voxel_size;
-
-      feat_map[position]->temp_points_.push_back(p_v);
-      feat_map[position]->new_points_num_++;
-    }
-    Eigen::Vector3d center(feat_map[position]->voxel_center_[0], 
-                           feat_map[position]->voxel_center_[1], 
-                           feat_map[position]->voxel_center_[2]);
-    if ((p_v.point - center).squaredNorm() < (feat_map[position]->pv_center.point - center).squaredNorm()) {
-      feat_map[position]->pv_center = p_v;
-    }
-  }
+  const auto settings = std::make_shared<const VoxelSettings>(
+      max_layer, layer_point_size, max_points_size, max_mature_points_size,
+      planer_threshold, voxel_size, max_points_per_voxel, reduction_ratio, hybrid_metric_enabled);
+  for (const auto &p : input_points)
+    rootFor(feat_map, p.point, voxel_size, settings).addSample(p);
 
   for (auto iter = feat_map.begin(); iter != feat_map.end(); ++iter) {
     iter->second->initialize();
@@ -87,38 +94,25 @@ void updateVoxelMap(const std::vector<PointWithCov> &input_points,
                     const int reduction_ratio,
                     const double hybrid_metric_enabled,
                     tsl::robin_map<VoxelKey, OctoTree *, VoxelHash> &feat_map) {
-    uint plsize = input_points.size();
-    for (uint i = 0; i < plsize; i++) {
-        const PointWithCov p_v = input_points[i];
-        const Vec3& loc_xyz = p_v.point;
-        VoxelKey position(loc_xyz / voxel_size);
-        auto iter = feat_map.find(position);
-        if (iter != feat_map.end()) {
-            feat_map[position]->update(p_v);
-        } else {
-            OctoTree *octo_tree =
-                    new OctoTree(max_layer, 0, layer_point_size, max_points_size,
-                                 max_mature_points_size,
-                                 planer_threshold,
-                                 voxel_size, max_points_per_voxel, reduction_ratio, hybrid_metric_enabled);
-            feat_map[position] = octo_tree;
-            feat_map[position]->quater_length_ = voxel_size / 4;
-            feat_map[position]->voxel_center_[0] = (0.5 + position.x) * voxel_size;
-            feat_map[position]->voxel_center_[1] = (0.5 + position.y) * voxel_size;
-            feat_map[position]->voxel_center_[2] = (0.5 + position.z) * voxel_size;
-            feat_map[position]->update(p_v);
-        }
-    }
+  const auto settings = std::make_shared<const VoxelSettings>(
+      max_layer, layer_point_size, max_points_size, max_mature_points_size,
+      planer_threshold, voxel_size, max_points_per_voxel, reduction_ratio, hybrid_metric_enabled);
+  for (const auto &p : input_points)
+    rootFor(feat_map, p.point, voxel_size, settings).update(p);
 }
 
 void removePointsFarFromLocation(const Vec3 &pos,
                                  tsl::robin_map<VoxelKey, OctoTree *, VoxelHash> &feat_map,
                                  const double max_distance,
-                                 std::vector<VoxelKey> *removed) {
+                                 std::vector<VoxelKey> *removed, float root_edge) {
     const auto squared_max_distance = max_distance * max_distance;
     for (auto it = feat_map.begin(); it != feat_map.end();) {
         const auto &[voxel, current_octo] = *it;
-        const auto pt = Vec3(current_octo->voxel_center_);
+        // Uniform maps can use the original key arithmetic. Avoid a random
+        // access to every root on each scan. Keep the stored-centre path
+        // for callers that supply their own cells.
+        const auto pt = root_edge > 0 ? rootCenter(voxel, root_edge)
+                                      : Vec3(current_octo->voxel_center_);
         if ((pt - pos).squaredNorm() >= (squared_max_distance)) {
             if (removed) removed->push_back(voxel);
             delete  current_octo;

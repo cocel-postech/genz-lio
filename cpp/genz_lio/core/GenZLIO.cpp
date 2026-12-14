@@ -189,7 +189,8 @@ void GenZLIO::foldScanIntoMap(const PointCloud &cloud, const std::vector<Mat3> &
     if (mapping.map_range > 0.0) {
         std::vector<VoxelKey> removed;
         removePointsFarFromLocation(state.pos, voxel_map_, mapping.map_range,
-                                    track_map_ && !display_map_reset_ ? &removed : nullptr);
+                                    track_map_ && !display_map_reset_ ? &removed : nullptr,
+                                    static_cast<float>(mapping.voxel_size));
         for (const auto &key : removed) display_map_changes_[key] = false;
     }
 }

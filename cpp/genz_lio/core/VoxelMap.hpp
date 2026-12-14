@@ -12,13 +12,15 @@
 
 #include <tsl/robin_map.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <mutex>
 #include <memory>
 #include <utility>
 #include <limits>
+#include <variant>
 #include <vector>
 
 namespace genz_lio {
@@ -33,114 +35,149 @@ extern std::atomic<int> g_plane_id;
 constexpr int kNumMatchPoints = 5;
 constexpr double degToRad(const double degrees) { return degrees * M_PI / 180.0; }
 
-/// Immutable thresholds shared by a root voxel and its descendants.
-class LayerThresholds {
-  std::shared_ptr<const std::vector<int>> values_;
-public:
-  LayerThresholds(std::vector<int> values) : values_(std::make_shared<const std::vector<int>>(std::move(values))) {}
-  LayerThresholds(std::initializer_list<int> values) : LayerThresholds(std::vector<int>(values)) {}
-  int operator[](std::size_t i) const { return (*values_)[i]; }
-  const void *storageIdentity() const { return values_.get(); }
+/// Immutable fitting policy, shared by the roots created in one update
+/// and by their descendants. Spacing and candidate budgets depend only on depth.
+struct VoxelSettings {
+  struct Layer {
+    int min_points;
+    int max_candidates;
+    double squared_spacing;
+  };
+
+  int depth;
+  int max_points;
+  int max_mature_points;
+  float planar_threshold;
+  bool hybrid;
+  std::vector<Layer> layers;
+
+  VoxelSettings(int depth, const std::vector<int> &thresholds, int max_points,
+                int max_mature_points, float planar_threshold, double voxel_size,
+                int max_candidates, int reduction_ratio, bool hybrid);
 };
 
 class OctoTree {
 public:
-  std::vector<MapPoint> temp_points_; // all points in an octo tree
-  std::vector<MapPoint> grid_points_; // Point-to-point candidates, kept only once a plane has been fitted. A cell that
-// fails the planarity test is subdivided instead, so its points live deeper down.
-  Plane *plane_ptr_;
+  using Children = std::array<OctoTree *, 8>;
+  using Indices = std::vector<std::size_t>;
+  using Candidates = std::vector<MapPoint>;
+
+  double voxel_center_[3] = {};
+  Plane *plane_ptr_ = nullptr;
+  // A split cell no longer fits points. Its rejected fit normally has
+  // all-zero uncertainty, and the remaining fields still feed ROS markers.
+  struct Branch {
+    Children children{};
+    PlaneFit fit;
+  };
+  std::unique_ptr<Branch> branch_;
   int max_layer_;
   int layer_;
-  int octo_state_; // 0 is end of tree, 1 is not
-  OctoTree *leaves_[8];
-  double voxel_center_[3]; // x, y, z
-  MapPoint pv_center;
-  LayerThresholds layer_point_size_;
-  float quater_length_;
-  float planer_threshold_;
-  int max_plane_update_threshold_;
-  int update_size_threshold_;
-  int all_points_num_;
-  int new_points_num_;
-  int max_points_size_;
+  bool init_octo_ = false;
+  bool init_grids_ = false;
+  bool update_enable_ = true;
+  float quater_length_ = 0;
+  std::vector<MapPoint> temp_points_;
+  std::variant<Indices, Candidates> grid_;
+  std::shared_ptr<const VoxelSettings> settings_;
+  int all_points_num_ = 0;
+  int new_points_num_ = 0;
+  static constexpr int update_size_threshold_ = 5;
 
-  int max_mature_points_size_;
-  // By SJKim
-  double octo_size_;
-  int max_points_per_voxel_;  // Point budget of a root voxel.
-  double squared_map_resolution_;     // voxel_size^2, the discretization scale implied by the root voxel's budget.
-  double voxel_size_;       // Root edge length in metres, including sub-metre sizes.
-  int reduction_ratio_;       // A subdivided cell keeps max_points_per_voxel / reduction_ratio^layer points.
-  int max_points_per_octo_;   // Point budget of this cell.
+  // While a leaf is collecting samples, its centre representative is one of
+  // those samples. An index survives vector growth. Only a frozen leaf needs
+  // an independent copy, since it can still receive a closer point.
+  std::size_t center_index_ = std::numeric_limits<std::size_t>::max();
+  std::unique_ptr<MapPoint> frozen_center_;
 
-  bool init_octo_;
-  bool init_grids_;           // Set once a cell first fits a plane and seeds its point-to-point candidates.
-  bool update_enable_;
-  bool hybrid_metric_enabled_;              // Skips storing point-to-point candidates when the hybrid metric is disabled.
-  OctoTree(int max_layer, int layer, LayerThresholds layer_point_size,
-           int max_point_size,
-           int max_mature_points_size,
-           float planer_threshold,
-           double voxel_size, int max_points_per_voxel, int reduction_ratio, bool hybrid_metric_enabled)
-      : max_layer_(max_layer), layer_(layer),
-        layer_point_size_(layer_point_size), max_points_size_(max_point_size),
-        max_mature_points_size_(max_mature_points_size),
-        planer_threshold_(planer_threshold),
-        voxel_size_(voxel_size), max_points_per_voxel_(max_points_per_voxel),
-        reduction_ratio_(reduction_ratio), hybrid_metric_enabled_(hybrid_metric_enabled){
-    temp_points_.clear();
-    octo_state_ = 0;
-    new_points_num_ = 0;
-    all_points_num_ = 0;
-    // when new points num > 5, do a update
-    update_size_threshold_ = 5;
-    init_octo_ = false;
-    init_grids_ = false;
-    update_enable_ = true;
-    max_plane_update_threshold_ = layer_point_size_[layer_];
+  OctoTree(int layer, std::shared_ptr<const VoxelSettings> settings)
+      : max_layer_(settings->depth), layer_(layer),
+        settings_(std::move(settings)) {}
 
+  OctoTree(int max_layer, int layer, const std::vector<int> &thresholds,
+           int max_points, int max_mature_points, float planar_threshold,
+           double voxel_size, int max_candidates, int reduction_ratio, bool hybrid)
+      : OctoTree(layer, std::make_shared<const VoxelSettings>(
+            max_layer, thresholds, max_points, max_mature_points, planar_threshold,
+            voxel_size, max_candidates, reduction_ratio, hybrid)) {}
 
-    // Storage budgets. At the root, layer_ is 0, so the two coincide.
-    // Map resolution follows from the cell size and its point budget, as in KISS-ICP.
-    max_points_per_octo_ = std::max((int)(max_points_per_voxel_/std::pow(reduction_ratio_, layer_)), 1);
-    octo_size_ = voxel_size_/std::pow(2.0, layer_);
-    squared_map_resolution_ = octo_size_*octo_size_/max_points_per_octo_;
+  const VoxelSettings::Layer &policy() const { return settings_->layers[layer_]; }
 
-    for (int i = 0; i < 8; i++) {
-      leaves_[i] = nullptr;
+  bool isPlanar() const { return plane_ptr_ && plane_ptr_->is_plane; }
+
+  const PlaneFit &fit() const {
+    static const PlaneFit empty;
+    if (plane_ptr_) return *plane_ptr_;
+    return branch_ ? branch_->fit : empty;
+  }
+
+  // Snapshots and visualization can ask for the original full record.
+  Plane plane() const {
+    if (plane_ptr_) return *plane_ptr_;
+    Plane result;
+    static_cast<PlaneFit &>(result) = fit();
+    return result;
+  }
+
+  const Children &children() const {
+    static const Children empty{};
+    return branch_ ? branch_->children : empty;
+  }
+
+  const MapPoint &centerPoint() const {
+    static const MapPoint origin;
+    if (frozen_center_) return *frozen_center_;
+    return center_index_ < temp_points_.size() ? temp_points_[center_index_] : origin;
+  }
+
+  // Grow dense cells in smaller steps. The budget bounds spare capacity,
+  // never the number of incoming points (a seed scan may exceed it).
+  static void append(std::vector<MapPoint> &points, const MapPoint &p, std::size_t budget) {
+    const std::size_t n = points.size();
+    if (n == points.capacity()) {
+      const std::size_t increment = n < 2 ? 1 : std::max<std::size_t>(2, n / 4);
+      points.reserve(n + (n < budget ? std::min(budget - n, increment) : increment));
     }
-    plane_ptr_ = nullptr;
+    points.push_back(p);
   }
 
-  // Unfitted cells share a read-only empty plane instead of allocating one each.
-  const Plane &plane() const {
-    static const Plane empty;
-    return plane_ptr_ ? *plane_ptr_ : empty;
+  bool nearerCenter(const MapPoint &p) const {
+    const Vec3 center(voxel_center_);
+    return (p.point - center).squaredNorm() < (centerPoint().point - center).squaredNorm();
   }
 
-  // Frozen planar cells need only their candidate points. Retain samples when
-  // future refitting is enabled or the visualizer still reads the raw samples.
-  void releaseUnusedSamples() {
-    if (init_octo_ && plane().is_plane && !update_enable_ &&
-        max_mature_points_size_ == max_points_size_ && init_grids_ && !grid_points_.empty())
-      std::vector<MapPoint>().swap(temp_points_);
+  void addSample(const MapPoint &p) {
+    const bool closer = nearerCenter(p);
+    append(temp_points_, p, settings_->max_points);
+    if (closer) center_index_ = temp_points_.size() - 1;
+    ++new_points_num_;
   }
 
-  // Used when pruning voxels that have fallen far behind the sensor.
-  ~OctoTree() {
+  void releaseSamples() {
+    if (temp_points_.empty()) return;
+    if (init_grids_) detachCandidates();
+    if (!frozen_center_) frozen_center_ = std::make_unique<MapPoint>(centerPoint());
     std::vector<MapPoint>().swap(temp_points_);
-    std::vector<MapPoint>().swap(grid_points_);
-    if (plane_ptr_) {
-        delete plane_ptr_;
-        plane_ptr_ = nullptr;
-    }
-    for (int i = 0; i < 8; i++) {
-        if (leaves_[i]) {
-            delete leaves_[i];
-            leaves_[i] = nullptr;
-        }
+  }
+
+  // A frozen leaf still needs its samples if it may refit with outliers,
+  // or if they are the only source of visualization points.
+  void releaseUnusedSamples() {
+    if (update_enable_ || temp_points_.empty() || !init_grids_ || !candidateCount()) return;
+    if (isPlanar() && settings_->max_mature_points != settings_->max_points &&
+        all_points_num_ < settings_->max_mature_points) return;
+    releaseSamples();
+  }
+
+  ~OctoTree() {
+    delete plane_ptr_;
+    if (branch_) {
+      for (auto *child : branch_->children) delete child;
     }
   }
+
+  static const Mat3 &sampleCovariance(const PointWithCov &p) { return p.cov; }
+  static Mat3 sampleCovariance(const MapPoint &p) { return p.cov.matrix(); }
 
   /**
    * Fits a plane to `points`: the centre, the covariance and its eigenvalues and
@@ -156,8 +193,7 @@ public:
     if (!plane) plane = new Plane;
     plane->plane_cov = Eigen::Matrix<double, 6, 6>::Zero();
 
-    // Folds only the newly arrived points into the existing centre and covariance,
-// rather than refitting over every point the cell has ever held.
+    // Fold only the newly arrived points into the existing centre and covariance.
     if (plane->is_init) {
       plane->covariance += plane->center * plane->center.transpose();
       plane->covariance *= plane->points_size;
@@ -208,12 +244,9 @@ public:
     // numerically resolved eigengap before dividing by it in the normal Jacobian.
     const double eigengap_tolerance = 64 * std::numeric_limits<double>::epsilon() *
                                       std::max(1.0, evalsReal.cwiseAbs().maxCoeff());
-    bool estimate_plane = (evalsReal(evalsMin) < planer_threshold_) &&
+    bool estimate_plane = (evalsReal(evalsMin) < settings_->planar_threshold) &&
                           (evalsReal(evalsMid) - evalsReal(evalsMin) > eigengap_tolerance);
     if (estimate_plane) {
-      std::vector<int> index(points.size());
-      std::vector<Eigen::Matrix<double, 6, 6>> temp_matrix(points.size());
-
       for (int i = 0; i < points.size(); i++) {
         Eigen::Matrix<double, 6, 3> J;
         Eigen::Matrix3d F;
@@ -233,7 +266,7 @@ public:
         }
         J.block<3, 3>(0, 0) = evecs.real() * F;
         J.block<3, 3>(3, 0) = J_Q;
-        plane->plane_cov += J * points[i].cov * J.transpose();
+        plane->plane_cov += J * sampleCovariance(points[i]) * J.transpose();
       }
 
       plane->normal << evecs.real()(0, evalsMin), evecs.real()(1, evalsMin),
@@ -294,125 +327,119 @@ public:
     }
   }
 
-  void initCandidatePoints(){
-    // On the first successful plane fit, seed the point-to-point candidates from the
-// points gathered so far.
-    grid_points_.clear();
-    grid_points_.reserve(std::min<std::size_t>(max_points_per_octo_, temp_points_.size()));
+  // Growing leaves already own every candidate in the fit buffer. Keep
+  // indices until candidates start outliving (or diverging from) the samples.
+  std::size_t candidateCount() const {
+    return std::visit([](const auto &v) { return v.size(); }, grid_);
+  }
 
-    for (const auto& point : temp_points_) {
-      // Check if the point is already in the grid points
-      if (grid_points_.size() == max_points_per_octo_)
-        break;
-      if (std::any_of(grid_points_.cbegin(), grid_points_.cend(),
-                      [&](const auto &grid_point) {
-                          return (grid_point.point - point.point).squaredNorm() < squared_map_resolution_;
-                      })){
-        continue;
-      }
-      grid_points_.emplace_back(point);
+  const MapPoint &candidate(std::size_t i) const {
+    if (const auto *indices = std::get_if<Indices>(&grid_))
+      return temp_points_[(*indices)[i]];
+    return std::get<Candidates>(grid_)[i];
+  }
+
+  std::size_t displayCount() const {
+    const auto count = candidateCount();
+    return count ? count : temp_points_.size();
+  }
+
+  const MapPoint &displayPoint(std::size_t i) const {
+    return candidateCount() ? candidate(i) : temp_points_[i];
+  }
+
+  void detachCandidates() {
+    if (const auto *indices = std::get_if<Indices>(&grid_)) {
+      Candidates points;
+      points.reserve(indices->size());
+      for (const auto index : *indices) points.push_back(temp_points_[index]);
+      grid_ = std::move(points);
+    }
+  }
+
+  void initCandidatePoints() {
+    grid_.emplace<Indices>();
+    for (std::size_t i = 0; i < temp_points_.size(); ++i) {
+      if (candidateCount() == policy().max_candidates) break;
+      updateCandidatePoint(temp_points_[i], i);
     }
     init_grids_ = true;
-    return;
   }
 
-  // Folds a single point into the cell.
-  void updateCandidatePoint(const MapPoint &point) {
-    if (grid_points_.size() == max_points_per_octo_ || std::any_of(grid_points_.cbegin(), grid_points_.cend(),
-                    [&](const auto &grid_point) {
-                        return (grid_point.point - point.point).squaredNorm() < squared_map_resolution_;
-                    })){
-      return;
+  void updateCandidatePoint(const MapPoint &point,
+                            std::size_t index = std::numeric_limits<std::size_t>::max()) {
+    const auto count = candidateCount();
+    const auto &layer = policy();
+    if (count == layer.max_candidates) return;
+    for (std::size_t i = 0; i < count; ++i)
+      if ((candidate(i).point - point.point).squaredNorm() < layer.squared_spacing) return;
+
+    if (index < temp_points_.size() && std::holds_alternative<Indices>(grid_)) {
+      std::get<Indices>(grid_).push_back(index);
+    } else {
+      detachCandidates();
+      append(std::get<Candidates>(grid_), point, policy().max_candidates);
     }
-    grid_points_.emplace_back(point);
-    return;
   }
 
-  void clearCandidatePoints(){
-    std::vector<MapPoint>().swap(grid_points_);
+  void clearCandidatePoints() {
+    grid_.emplace<Indices>();
     init_grids_ = false;
   }
 
-  void initialize() {
-    if (temp_points_.size() > max_plane_update_threshold_) {
-      initPlane(temp_points_, plane_ptr_, new_points_num_);
-      if (plane().is_plane == true) {
-        octo_state_ = 0;
-                if (temp_points_.size() > max_points_size_) {
-          update_enable_ = false;
-        }
-        // Before initialization the cell searches its temporary points; once a plane is
-// fitted the candidates are seeded, and otherwise the cell is subdivided.
-        if (hybrid_metric_enabled_ && !init_grids_)  initCandidatePoints();
-
-      } else {
-        octo_state_ = 1;
-        subdivide();
-        if (hybrid_metric_enabled_ && layer_ == max_layer_ - 1 && !init_grids_)
-          initCandidatePoints();
-        // Only release the temporary points if the cell can still be subdivided.
-        if (hybrid_metric_enabled_ && init_grids_ && layer_ < max_layer_ - 1) clearCandidatePoints();
-      }
-      init_octo_ = true;
-      new_points_num_ = 0;
-      releaseUnusedSamples();
+  void initialize(bool inherited = false) {
+    if (temp_points_.size() <= policy().min_points) return;
+    initPlane(temp_points_, plane_ptr_, new_points_num_);
+    if (isPlanar()) {
+      // A batch inherited from a split parent seeds the fit but does not
+      // consume the child's online update budget.
+      if (!inherited && temp_points_.size() > settings_->max_points) update_enable_ = false;
+    } else {
+      subdivide();
     }
+    if (settings_->hybrid && (isPlanar() || layer_ == max_layer_ - 1)) initCandidatePoints();
+    init_octo_ = true;
+    new_points_num_ = 0;
+    releaseUnusedSamples();
+  }
+
+  OctoTree &childFor(const Vec3 &point) {
+    const int x = point.x() > voxel_center_[0];
+    const int y = point.y() > voxel_center_[1];
+    const int z = point.z() > voxel_center_[2];
+    if (!branch_) {
+      branch_ = std::make_unique<Branch>();
+      if (plane_ptr_ && !plane_ptr_->is_plane && (plane_ptr_->plane_cov.array() == 0.0).all()) {
+        branch_->fit = *plane_ptr_;
+        delete plane_ptr_;
+        plane_ptr_ = nullptr;
+      }
+    }
+    auto &child = branch_->children[4 * x + 2 * y + z];
+    if (!child) {
+      child = new OctoTree(layer_ + 1, settings_);
+      child->voxel_center_[0] = voxel_center_[0] + (2 * x - 1) * quater_length_;
+      child->voxel_center_[1] = voxel_center_[1] + (2 * y - 1) * quater_length_;
+      child->voxel_center_[2] = voxel_center_[2] + (2 * z - 1) * quater_length_;
+      child->quater_length_ = quater_length_ / 2;
+    }
+    return *child;
   }
 
   void subdivide() {
-    if (layer_ >= max_layer_ - 1) {
-      octo_state_ = 0;
-      return;
+    if (layer_ >= max_layer_ - 1) return;
+    for (const auto &point : temp_points_) {
+      auto &child = childFor(point.point);
+      // During initial subdivision the original representative is the first
+      // sample in each child. Online insertions subsequently refine it.
+      if (child.temp_points_.empty()) child.center_index_ = 0;
+      append(child.temp_points_, point, child.settings_->max_points);
+      ++child.new_points_num_;
     }
-    for (size_t i = 0; i < temp_points_.size(); i++) {
-            int xyz[3] = {
-        temp_points_[i].point[0] > voxel_center_[0] ? 1 : 0,
-        temp_points_[i].point[1] > voxel_center_[1] ? 1 : 0,
-        temp_points_[i].point[2] > voxel_center_[2] ? 1 : 0
-      };
-      int leafnum = 4 * xyz[0] + 2 * xyz[1] + xyz[2];
-      if (leaves_[leafnum] == nullptr) {
-        leaves_[leafnum] = new OctoTree(
-            max_layer_, layer_ + 1, layer_point_size_, max_points_size_,
-            max_mature_points_size_,
-            planer_threshold_,
-            voxel_size_, max_points_per_voxel_, reduction_ratio_, hybrid_metric_enabled_);
-
-        leaves_[leafnum]->voxel_center_[0] =
-            voxel_center_[0] + (2 * xyz[0] - 1) * quater_length_;
-        leaves_[leafnum]->voxel_center_[1] =
-            voxel_center_[1] + (2 * xyz[1] - 1) * quater_length_;
-        leaves_[leafnum]->voxel_center_[2] =
-            voxel_center_[2] + (2 * xyz[2] - 1) * quater_length_;
-
-        leaves_[leafnum]->quater_length_ = quater_length_ / 2;
-        leaves_[leafnum]->pv_center = temp_points_[i];
-      }
-
-      leaves_[leafnum]->temp_points_.push_back(temp_points_[i]);
-      leaves_[leafnum]->new_points_num_++;
-    }
-    for (uint i = 0; i < 8; i++) {
-      if (leaves_[i] != nullptr) {
-        if (leaves_[i]->temp_points_.size() >
-            leaves_[i]->max_plane_update_threshold_) {
-
-          initPlane(leaves_[i]->temp_points_, leaves_[i]->plane_ptr_, leaves_[i]->new_points_num_);
-          if (leaves_[i]->plane().is_plane) {
-            leaves_[i]->octo_state_ = 0;
-            if (hybrid_metric_enabled_ && !leaves_[i]->init_grids_) leaves_[i]->initCandidatePoints(); 
-          } else {
-            leaves_[i]->octo_state_ = 1;
-            leaves_[i]->subdivide();
-            if (hybrid_metric_enabled_ && leaves_[i]->layer_ == max_layer_ - 1 &&
-                !leaves_[i]->init_grids_) leaves_[i]->initCandidatePoints();
-            if (hybrid_metric_enabled_ && leaves_[i]->init_grids_ && leaves_[i]->layer_ < max_layer_ - 1) leaves_[i]->clearCandidatePoints();
-          }
-          leaves_[i]->init_octo_ = true;
-          leaves_[i]->new_points_num_ = 0;
-          leaves_[i]->releaseUnusedSamples();
-        }
-      }
+    // The parent will only dispatch queries and updates to its children.
+    std::vector<MapPoint>().swap(temp_points_);
+    for (auto *child : children()) {
+      if (child) child->initialize(true);
     }
   }
 
@@ -441,7 +468,7 @@ public:
       J_nq.block<1, 3>(0, 0) = point - plane->center;
       J_nq.block<1, 3>(0, 3) = -plane->normal;
       double sigma_l = J_nq * plane->plane_cov * J_nq.transpose();
-      sigma_l += plane->normal.transpose() * pv.cov * plane->normal;
+      sigma_l += plane->normal.transpose() * pv.cov.matrix() * plane->normal;
       if (dis_to_plane < sigma_num * sqrt(sigma_l)) is_on_plane = true;
     }
 
@@ -450,116 +477,62 @@ public:
 
   // Once enough points have fallen outside the plane, refit the cell using them.
   void refitPlaneWithOutliers(const MapPoint &pv) {
-    if (!update_enable_) {
-      if (all_points_num_ < max_mature_points_size_) {
-        if (!isPointOnPlane(plane_ptr_, pv)) {
-
-          plane_ptr_->num_out_of_plane++;
-          temp_points_.push_back(pv);
-          all_points_num_++;
-          ++new_points_num_;
-
-          if (plane_ptr_->num_out_of_plane > max_plane_update_threshold_) {
-            initPlane(temp_points_, plane_ptr_, new_points_num_);
-            new_points_num_ = 0;
-            plane_ptr_->num_out_of_plane = 0;
-          }
-        }
-        }
-        else {
-          if (temp_points_.size() != 0) std::vector<MapPoint>().swap(temp_points_);
-        }
+    if (update_enable_) return;
+    if (all_points_num_ >= settings_->max_mature_points) {
+      releaseSamples();
+      return;
     }
-    return;
+    if (isPointOnPlane(plane_ptr_, pv)) return;
+    append(temp_points_, pv, settings_->max_mature_points);
+    ++all_points_num_;
+    ++new_points_num_;
+    if (++plane_ptr_->num_out_of_plane > policy().min_points) {
+      initPlane(temp_points_, plane_ptr_, new_points_num_);
+      new_points_num_ = 0;
+      plane_ptr_->num_out_of_plane = 0;
+    }
   }
 
   void update(const MapPoint &pv) {
-    // save the most closest point to the center of the voxel
-    Eigen::Vector3d center(voxel_center_[0], voxel_center_[1], voxel_center_[2]);
-    if ((pv.point - center).squaredNorm() < (pv_center.point - center).squaredNorm()) {
-      pv_center = pv;
-    }
-
     if (!init_octo_) {
-      new_points_num_++;
-      all_points_num_++;
-      temp_points_.push_back(pv);
-      if (temp_points_.size() > max_plane_update_threshold_) {
-        initialize();
-      }
-    } else {
-      if (plane().is_plane) {
-        // With a plane in place, every incoming point is also offered to the
-// point-to-point candidate set.
-        if (hybrid_metric_enabled_ && init_grids_) updateCandidatePoint(pv);
-        if (update_enable_) {
-          new_points_num_++;
-          all_points_num_++;
-          if (update_enable_) temp_points_.push_back(pv);
-
-          if (new_points_num_ > update_size_threshold_) {
-            if (update_enable_) initPlane(temp_points_, plane_ptr_, new_points_num_);
-            new_points_num_ = 0;
-          }
-          if (all_points_num_ >= max_points_size_) {
-            update_enable_ = false;
-          }
-        } else {
-          // Refit path for a cell whose point budget is exhausted and whose updates are off.
-          if (max_mature_points_size_ != max_points_size_)  refitPlaneWithOutliers(pv);
-          releaseUnusedSamples();
-          return;
-        }
-      } else {
-        if (layer_ < max_layer_-1) {
-          if (temp_points_.size() != 0) {
-            std::vector<MapPoint>().swap(temp_points_);
-          }
-          int xyz[3] = {
-            pv.point[0] > voxel_center_[0] ? 1 : 0,
-            pv.point[1] > voxel_center_[1] ? 1 : 0,
-            pv.point[2] > voxel_center_[2] ? 1 : 0
-          };
-          int leafnum = 4 * xyz[0] + 2 * xyz[1] + xyz[2];
-          if (leaves_[leafnum] != nullptr) {
-            leaves_[leafnum]->update(pv);
-          } else {
-            leaves_[leafnum] = new OctoTree(
-                max_layer_, layer_ + 1, layer_point_size_, max_points_size_,
-                max_mature_points_size_,
-                planer_threshold_,
-                voxel_size_, max_points_per_voxel_, reduction_ratio_, hybrid_metric_enabled_);
-            leaves_[leafnum]->voxel_center_[0] =
-                voxel_center_[0] + (2 * xyz[0] - 1) * quater_length_;
-            leaves_[leafnum]->voxel_center_[1] =
-                voxel_center_[1] + (2 * xyz[1] - 1) * quater_length_;
-            leaves_[leafnum]->voxel_center_[2] =
-                voxel_center_[2] + (2 * xyz[2] - 1) * quater_length_;
-            leaves_[leafnum]->quater_length_ = quater_length_ / 2;
-            leaves_[leafnum]->update(pv);
-          }
-          if (hybrid_metric_enabled_ && init_grids_) clearCandidatePoints();
-        } else {
-          if (update_enable_) {
-            new_points_num_++;
-            all_points_num_++;
-            if (update_enable_) temp_points_.push_back(pv);
-
-            if (new_points_num_ > update_size_threshold_) {
-              if (update_enable_) initPlane(temp_points_, plane_ptr_, new_points_num_);
-              new_points_num_ = 0;
-            }
-            if (all_points_num_ >= max_points_size_) update_enable_ = false;
-          }
-          // At the deepest layer the candidates may never have been seeded, since that
-// only happens on a successful plane fit; check before updating.
-          if (hybrid_metric_enabled_){
-            if (init_grids_) updateCandidatePoint(pv);
-            else initCandidatePoints();
-          } 
-        }
-      }
+      ++all_points_num_;
+      addSample(pv);
+      initialize();
+      return;
     }
+
+    const bool planar = isPlanar();
+    if (!planar && layer_ < max_layer_ - 1) {
+      // A formerly planar cell can also turn non-planar during a refit.
+      if (init_grids_) clearCandidatePoints();
+      if (!temp_points_.empty()) std::vector<MapPoint>().swap(temp_points_);
+      frozen_center_.reset();
+      childFor(pv.point).update(pv);
+      return;
+    }
+
+    const bool was_updating = update_enable_;
+    if (was_updating) {
+      ++all_points_num_;
+      addSample(pv);
+      if (new_points_num_ > update_size_threshold_) {
+        initPlane(temp_points_, plane_ptr_, new_points_num_);
+        new_points_num_ = 0;
+      }
+      if (all_points_num_ >= settings_->max_points) update_enable_ = false;
+    } else if (nearerCenter(pv)) {
+      if (!frozen_center_) frozen_center_ = std::make_unique<MapPoint>();
+      *frozen_center_ = pv;
+    }
+
+    if (settings_->hybrid) {
+      if (init_grids_) {
+        if (was_updating) updateCandidatePoint(pv, temp_points_.size() - 1);
+        else updateCandidatePoint(pv);
+      } else if (!planar) initCandidatePoints();
+    }
+    if (planar && !was_updating && settings_->max_mature_points != settings_->max_points)
+      refitPlaneWithOutliers(pv);
     releaseUnusedSamples();
   }
 };
@@ -593,7 +566,8 @@ void updateVoxelMap(const std::vector<PointWithCov> &input_points,
 void removePointsFarFromLocation(const Vec3 &pos,
                                  tsl::robin_map<VoxelKey, OctoTree *, VoxelHash> &feat_map,
                                  const double max_distance,
-                                 std::vector<VoxelKey> *removed = nullptr);
+                                 std::vector<VoxelKey> *removed = nullptr,
+                                 float root_edge = 0.0f);
 
 // Nearest-neighbour search.
 
